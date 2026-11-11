@@ -32,3 +32,20 @@ pub use table_provider::IcebergTableProviderFactory;
 
 // re-export of iceberg-rust.
 pub use iceberg;
+
+/// Temporary, for timing lines: names a scan by the table folder of its first data file.
+///
+/// The eager scan doesn't keep its table name, so we take the two folders above `/data/` in the
+/// file path, which are the namespace and table folders in our warehouse layout.
+#[doc(hidden)]
+pub fn timing_table(tasks: &[iceberg::scan::FileScanTask]) -> String {
+    let Some(task) = tasks.first() else {
+        return "-".to_string();
+    };
+    let path = task.data_file_path();
+    let table_dir = path.split("/data/").next().unwrap_or(path);
+    let mut parts = table_dir.rsplit('/');
+    let table = parts.next().unwrap_or("-");
+    let namespace = parts.next().unwrap_or("-");
+    format!("{namespace}/{table}")
+}

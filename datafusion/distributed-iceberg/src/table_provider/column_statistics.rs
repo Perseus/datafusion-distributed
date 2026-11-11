@@ -175,6 +175,7 @@ pub async fn compute_column_stats(
     fields_ids: Vec<i32>,
     snapshot: Option<SnapshotRef>,
 ) -> Result<Vec<ColumnStatistics>> {
+    let timing_start = std::time::Instant::now();
     match snapshot {
         Some(actual_snapshot) => {
             let metadata = table.metadata();
@@ -202,6 +203,15 @@ pub async fn compute_column_stats(
                 .filter(|manifest| manifest.content == ManifestContentType::Data)
                 .cloned()
                 .collect();
+            datafusion_distributed::timing(
+                "ice_colstats_manifest_list",
+                format_args!(
+                    "table={} manifests={} ms={:.3}",
+                    table.identifier(),
+                    manifests.len(),
+                    timing_start.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
             let mut join_set = JoinSet::new();
 
             for manifest_file in manifests {
@@ -238,6 +248,14 @@ pub async fn compute_column_stats(
                 }
             }
 
+            datafusion_distributed::timing(
+                "ice_colstats_manifests_read",
+                format_args!(
+                    "table={} ms={:.3}",
+                    table.identifier(),
+                    timing_start.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
             let mut merged: Vec<ColumnStatistics> = merged
                 .into_iter()
                 .map(|cs| cs.unwrap_or_else(ColumnStatistics::new_unknown))

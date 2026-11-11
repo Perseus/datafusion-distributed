@@ -35,6 +35,19 @@ pub(crate) async fn plan_scan(
     opts: IcebergDataSourceOptions<'_>,
     context: Arc<TaskContext>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let timing_table = table.identifier().to_string();
+    let timing_start = std::time::Instant::now();
+    let timing_ms = || timing_start.elapsed().as_secs_f64() * 1000.0;
+    datafusion_distributed::timing(
+        "ice_scan_start",
+        format_args!(
+            "table={timing_table} columns={} filters={} eager={} stats={}",
+            opts.projection.map_or(schema.fields().len(), |p| p.len()),
+            opts.filters.len(),
+            IcebergConfig::from_task_context(&context).eager_file_planning,
+            IcebergConfig::from_task_context(&context).column_stats_enabled,
+        ),
+    );
     let output_schema = match opts.projection {
         None => schema.clone(),
         Some(projection) => Arc::new(schema.project(projection)?),
@@ -100,19 +113,47 @@ pub(crate) async fn plan_scan(
             builder = builder.with_column_stats(column_stats_names(schema, fields)?);
         }
         let table_scan = builder.build().map_err(df_err)?;
+        datafusion_distributed::timing(
+            "ice_scan_built",
+            format_args!("table={timing_table} ms={:.3}", timing_ms()),
+        );
         // File discovery runs on Iceberg's I/O runtime and is canceled if planning is dropped.
         let (_cancel_on_drop, canceled) = oneshot::channel::<()>();
         let planning_context = Arc::clone(&context);
+        let collect_table = timing_table.clone();
         let task = scan.iceberg_runtime.io().spawn(async move {
-            tokio::select! {
+            // The gap from ice_scan_built to this line is the wait for an I/O runtime thread.
+            let collect_start = std::time::Instant::now();
+            datafusion_distributed::timing(
+                "ice_collect_start",
+                format_args!("table={collect_table}"),
+            );
+            let planned = tokio::select! {
                 _ = canceled => exec_err!("Iceberg scan planning canceled"),
                 planned = PlannedFiles::collect(table_scan, &planning_context) => planned,
-            }
+            };
+            datafusion_distributed::timing(
+                "ice_collect_end",
+                format_args!(
+                    "table={collect_table} files={} ms={:.3}",
+                    planned.as_ref().map_or(0, |files| files.tasks().len()),
+                    collect_start.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
+            planned
         });
         Some(task.await.map_err(df_err)??)
     } else {
         None
     };
+    datafusion_distributed::timing(
+        "ice_files_planned",
+        format_args!(
+            "table={timing_table} files={} ms={:.3}",
+            planned.as_ref().map_or(0, |files| files.tasks().len()),
+            timing_ms()
+        ),
+    );
     let may_filter_rows = predicates.is_some()
         || planned
             .as_ref()
@@ -135,6 +176,18 @@ pub(crate) async fn plan_scan(
     } else {
         None
     };
+    datafusion_distributed::timing(
+        "ice_stats_done",
+        format_args!(
+            "table={timing_table} mode={} ms={:.3}",
+            match (&stats_fields, &planned) {
+                (None, _) => "off",
+                (Some(_), Some(_)) => "selected_files",
+                (Some(_), None) => "whole_table",
+            },
+            timing_ms()
+        ),
+    );
     if let Some(planned) = planned {
         let planned = Arc::new(planned);
         let mut statistics = planned.statistics(&scan.schema, may_filter_rows);
@@ -144,6 +197,15 @@ pub(crate) async fn plan_scan(
         let partitions = assign_files(planned.tasks().iter(), 1, partitioning.partition_count())?
             .pop()
             .expect("one task was assigned");
+        datafusion_distributed::timing(
+            "ice_scan_end",
+            format_args!(
+                "table={timing_table} files={} partitions={} ms={:.3}",
+                planned.tasks().len(),
+                partitioning.partition_count(),
+                timing_ms()
+            ),
+        );
         return Ok(DataSourceExec::from_data_source(EagerIcebergDataSource {
             scan,
             statistics: Arc::new(statistics),
@@ -151,6 +213,14 @@ pub(crate) async fn plan_scan(
             partitions: partitions.into(),
         }));
     }
+    datafusion_distributed::timing(
+        "ice_scan_end",
+        format_args!(
+            "table={timing_table} files=lazy partitions={} ms={:.3}",
+            partitioning.partition_count(),
+            timing_ms()
+        ),
+    );
     let feed = WorkUnitFeed::new(IcebergWorkUnitFeed {
         iceberg_table: table,
         snapshot_id: opts.snapshot_id,

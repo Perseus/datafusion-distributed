@@ -71,6 +71,7 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
                 inputs.len()
             );
         }
+        let timing_start = std::time::Instant::now();
         let source = pb::AssignedScan::decode(buf).map_err(|error| {
             proto_error(format!("failed to decode EagerIcebergDataSource: {error}"))
         })?;
@@ -105,6 +106,16 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
         )?;
         source.scan.filters = scan.filters;
         source.scan.dynamic_filtering_enabled = scan.dynamic_filtering_enabled;
+        datafusion_distributed::timing(
+            "ice_decode",
+            format_args!(
+                "table={} files={} bytes={} ms={:.3}",
+                crate::timing_table(source.files.tasks()),
+                source.files.tasks().len(),
+                buf.len(),
+                timing_start.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         Ok(DataSourceExec::from_data_source(source))
     }
 
@@ -123,6 +134,8 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
         let Some(source) = exec.data_source().downcast_ref::<EagerIcebergDataSource>() else {
             return internal_err!("expected DataSourceExec wrapping EagerIcebergDataSource");
         };
+        let timing_start = std::time::Instant::now();
+        let bytes_before = buf.len();
         let partitions = (0..source.output_partitioning().partition_count())
             .map(|partition| {
                 let tasks = source
@@ -140,9 +153,20 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
             config: Some(self.encode_config(source, proto_converter)?),
             partitions,
         };
-        proto.encode(buf).map_err(|error| {
+        let assigned_files: usize = proto.partitions.iter().map(|group| group.tasks.len()).sum();
+        let result = proto.encode(buf).map_err(|error| {
             proto_error(format!("failed to encode EagerIcebergDataSource: {error}"))
-        })
+        });
+        datafusion_distributed::timing(
+            "ice_encode",
+            format_args!(
+                "table={} files={assigned_files} bytes={} ms={:.3}",
+                crate::timing_table(source.files.tasks()),
+                buf.len() - bytes_before,
+                timing_start.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        result
     }
 }
 

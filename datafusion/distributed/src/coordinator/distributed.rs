@@ -218,6 +218,7 @@ impl ExecutionPlan for DistributedExec {
             );
         }
 
+        crate::timing("coord_execute_called", format_args!(""));
         let base_plan = Arc::clone(&self.base_plan);
         let prepared_plan = Arc::clone(&self.prepared_plan);
         let collect_dynamic_filters = self.completed_dynamic_filter_store.is_some();
@@ -247,10 +248,15 @@ impl ExecutionPlan for DistributedExec {
             let _guard = guard;
 
             let d_cfg = DistributedConfig::from_config_options(context.session_config().options())?;
+            crate::timing(
+                "coord_prepare_start",
+                format_args!("dynamic_task_count={}", d_cfg.dynamic_task_count),
+            );
             let mut prepared = match d_cfg.dynamic_task_count {
                 true => prepare_dynamic_plan(&query_coordinator, &base_plan).await?,
                 false => prepare_static_plan(&query_coordinator, &base_plan).await?,
             };
+            crate::timing("coord_prepare_end", format_args!(""));
 
             let dynamic_filtering_enabled =
                 is_local_dynamic_filtering_enabled(context.session_config());
@@ -269,12 +275,23 @@ impl ExecutionPlan for DistributedExec {
             // Send a failure through the channel too, behind the batches already
             // waiting there. Returned from this task instead, it could reach the
             // consumer before them.
+            crate::timing("coord_head_stage_executing", format_args!(""));
+            let mut batches = 0usize;
+            let mut rows = 0usize;
             while let Some(msg) = stream.next().await {
+                if batches == 0 {
+                    crate::timing("coord_first_batch", format_args!(""));
+                }
+                if let Ok(batch) = &msg {
+                    batches += 1;
+                    rows += batch.num_rows();
+                }
                 let failed = msg.is_err();
                 if tx.send(msg).await.is_err() || failed {
                     break; // channel closed, or the stream failed
                 }
             }
+            crate::timing("coord_stream_end", format_args!("batches={batches} rows={rows}"));
             Ok(())
         });
 
