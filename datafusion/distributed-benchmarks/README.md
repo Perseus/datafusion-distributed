@@ -175,9 +175,10 @@ source unchanged:
 testdata/tpch_iceberg/scale_factor=1/.../partitioned=false/target_file_size=1099511627776/
 ```
 
-It streams one source file at a time into unpartitioned, append-only Iceberg
-tables. Source file boundaries are preserved unless `--target-file-size`
-requests rolling. As with
+It streams one source file at a time into append-only Iceberg tables. Source
+file boundaries are preserved unless `--target-file-size` requests rolling. A
+table that the source keeps in `<column>=<value>` folders becomes an Iceberg
+table partitioned by those columns. As with
 `prepare-*`, `_SUCCESS` is written last, converting into a complete dataset does
 nothing, and any other non-empty destination is rejected. An existing Iceberg
 copy is therefore not updated when the Parquet source is regenerated: remove it

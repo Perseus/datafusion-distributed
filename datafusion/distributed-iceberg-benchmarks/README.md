@@ -15,7 +15,8 @@ cargo run -p datafusion-distributed-iceberg-benchmarks --release -- run \
 ```
 
 Preparation writes an immutable `tpch_iceberg` dataset by default, whose path repeats the input's
-parameters followed by `target_file_size`.
+parameters followed by `target_file_size`. The tables of a partitioned input
+(`prepare-tpcds --partitioned`) keep their partitions.
 Use `--output <directory|s3://bucket/prefix>` to choose its destination. The source must be a
 non-empty local Parquet dataset. Converting into a complete dataset does nothing, and any other
 non-empty destination is rejected. See the

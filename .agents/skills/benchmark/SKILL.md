@@ -43,7 +43,8 @@ target/release/dfbench compare $DATASET $ICEBERG                     # Parquet v
 ```
 
 `prepare` converts an existing Parquet dataset; converting into a complete dataset is a no-op, so
-remove the Iceberg copy after regenerating its source. Iceberg runs always load manifest column
+remove the Iceberg copy after regenerating its source. The tables of a `--partitioned` Parquet
+dataset keep their partitions. Iceberg runs always load manifest column
 statistics. See `datafusion/distributed-benchmarks/README.md` for S3 output and other options.
 
 ## Things worth knowing

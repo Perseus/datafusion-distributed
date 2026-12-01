@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, exec_datafusion_err, exec_err};
 
@@ -13,9 +14,12 @@ use datafusion_datasets::output::DatasetOutput;
 use datafusion_distributed_iceberg::IcebergIntegrationOptions;
 use datafusion_distributed_iceberg::iceberg;
 use futures::StreamExt;
-use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
+use iceberg::arrow::{
+    RecordBatchPartitionSplitter, arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema,
+};
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::DataFileFormat;
+use iceberg::spec::{DataFileFormat, PartitionSpec, Transform};
+use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
@@ -23,6 +27,8 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultFileNameGenerator, DefaultLocationGenerator,
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::partitioning::PartitioningWriter;
+use iceberg::writer::partitioning::clustered_writer::ClusteredWriter;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
 use parquet::file::properties::WriterProperties;
@@ -107,11 +113,24 @@ pub(super) async fn convert_parquet_to_iceberg(
             .unwrap()
             .to_str()
             .ok_or("Table name is not valid UTF-8")?;
-        let plans = parquet_file_plans(&ctx, &table_path).await?;
-        write_table(
+        let files = parquet_files(&table_path)?;
+        let Some(first_file) = files.first() else {
+            return Err(format!("Parquet table {table_name} contains no files").into());
+        };
+        let partition_columns = partition_columns(&table_path, first_file);
+        let plans = parquet_file_plans(&ctx, &files).await?;
+        let table = create_table(
             &catalog,
             &namespace,
             table_name,
+            plans[0].schema().as_ref(),
+            &partition_columns,
+            output,
+        )
+        .await?;
+        write_table(
+            &catalog,
+            &table,
             plans,
             ctx.task_ctx(),
             output,
@@ -123,19 +142,21 @@ pub(super) async fn convert_parquet_to_iceberg(
     Ok(())
 }
 
-async fn write_table(
+/// Creates the Iceberg table of one Parquet table. The table is partitioned by
+/// `partition_columns`, and with none it has no partitions.
+async fn create_table(
     catalog: &impl Catalog,
     namespace: &NamespaceIdent,
     table_name: &str,
-    plans: Vec<Arc<dyn ExecutionPlan>>,
-    task_ctx: Arc<datafusion::execution::TaskContext>,
+    schema: &Schema,
+    partition_columns: &[String],
     output: &DatasetOutput,
-    target_file_size: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(first_plan) = plans.first() else {
-        return Err(format!("Parquet table {table_name} contains no files").into());
-    };
-    let iceberg_schema = arrow_schema_to_schema_auto_assign_ids(first_plan.schema().as_ref())?;
+) -> Result<Table, Box<dyn std::error::Error>> {
+    let iceberg_schema = arrow_schema_to_schema_auto_assign_ids(schema)?;
+    let mut partition_spec = PartitionSpec::builder(iceberg_schema.clone());
+    for column in partition_columns {
+        partition_spec = partition_spec.add_partition_field(column, column, Transform::Identity)?;
+    }
     let table_location = format!("{}/{table_name}", output.location());
     let table = catalog
         .create_table(
@@ -144,12 +165,38 @@ async fn write_table(
                 .name(table_name.to_string())
                 .location(table_location)
                 .schema(iceberg_schema)
+                .partition_spec(partition_spec.build()?)
                 .build(),
         )
         .await?;
+    Ok(table)
+}
+
+/// Writes the rows of every plan into `table`, and commits them. Each plan reads one Parquet
+/// file, and its rows go into one data file unless the file reaches `target_file_size`.
+async fn write_table(
+    catalog: &impl Catalog,
+    table: &Table,
+    plans: Vec<Arc<dyn ExecutionPlan>>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+    output: &DatasetOutput,
+    target_file_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table_name = table.identifier().name();
     let arrow_schema_with_ids = Arc::new(schema_to_arrow_schema(
         table.metadata().current_schema().as_ref(),
     )?);
+    // A partitioned table needs the partition of every row it writes. The splitter reads it
+    // from the partition columns of the row.
+    let partition_spec = table.metadata().default_partition_spec();
+    let splitter = if partition_spec.is_unpartitioned() {
+        None
+    } else {
+        Some(RecordBatchPartitionSplitter::try_new_with_computed_values(
+            table.metadata().current_schema().clone(),
+            partition_spec.clone(),
+        )?)
+    };
     let mut data_files = Vec::new();
 
     let mut file_index = 0;
@@ -171,24 +218,34 @@ async fn write_table(
                 ),
             );
             file_index += 1;
-            let mut writer = DataFileWriterBuilder::new(rolling_writer)
-                .build(None)
-                .await?;
+            let writer = DataFileWriterBuilder::new(rolling_writer);
             let mut stream = plan.execute(partition, Arc::clone(&task_ctx))?;
-            while let Some(batch) = stream.next().await {
-                let batch = batch?;
-                writer
-                    .write(align_batch_schema(
-                        batch,
-                        Arc::clone(&arrow_schema_with_ids),
-                    )?)
-                    .await?;
+            match &splitter {
+                None => {
+                    let mut writer = writer.build(None).await?;
+                    while let Some(batch) = stream.next().await {
+                        let batch = align_batch_schema(batch?, Arc::clone(&arrow_schema_with_ids))?;
+                        writer.write(batch).await?;
+                    }
+                    data_files.extend(writer.close().await?);
+                }
+                Some(splitter) => {
+                    // A Parquet file of a partitioned table holds the rows of one partition, so
+                    // the writer keeps one data file open.
+                    let mut writer = ClusteredWriter::new(writer);
+                    while let Some(batch) = stream.next().await {
+                        let batch = align_batch_schema(batch?, Arc::clone(&arrow_schema_with_ids))?;
+                        for (partition_key, batch) in splitter.split(&batch)? {
+                            writer.write(partition_key, batch).await?;
+                        }
+                    }
+                    data_files.extend(writer.close().await?);
+                }
             }
-            data_files.extend(writer.close().await?);
         }
     }
 
-    let tx = Transaction::new(&table);
+    let tx = Transaction::new(table);
     let action = tx.fast_append().add_data_files(data_files);
     let table = action.apply(tx)?.commit(catalog).await?;
     // These benchmark tables are immutable: keep the committed metadata at a fixed path.
@@ -233,22 +290,46 @@ pub async fn register_tables(
     Ok(())
 }
 
-async fn parquet_file_plans(
-    ctx: &SessionContext,
-    table_dir: &Path,
-) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+/// The Parquet files of a table, in path order. A partitioned table keeps its files in
+/// `<column>=<value>` folders, so we look inside the table's folders too.
+fn parquet_files(table_dir: &Path) -> Result<Vec<PathBuf>, DataFusionError> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(table_dir)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "parquet")
-        {
-            files.push(path);
+    let mut folders = vec![table_dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "parquet")
+            {
+                files.push(path);
+            }
         }
     }
     files.sort_unstable();
+    Ok(files)
+}
 
+/// The partition columns of a Parquet table: the names of the `<column>=<value>` folders
+/// between the table's folder and one of its files.
+fn partition_columns(table_dir: &Path, file: &Path) -> Vec<String> {
+    let folders = file.strip_prefix(table_dir).ok().and_then(Path::parent);
+    folders
+        .into_iter()
+        .flat_map(Path::iter)
+        .filter_map(|folder| {
+            let (column, _value) = folder.to_str()?.split_once('=')?;
+            Some(column.to_string())
+        })
+        .collect()
+}
+
+async fn parquet_file_plans(
+    ctx: &SessionContext,
+    files: &[PathBuf],
+) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
     let mut plans = Vec::with_capacity(files.len());
     for file in files {
         let Some(file) = file.to_str() else {
