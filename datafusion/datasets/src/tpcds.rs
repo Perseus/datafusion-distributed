@@ -39,7 +39,8 @@ impl TpcdsSpec {
 
 /// Per-table columns, using the canonical column names. Sort keys are the columns that the pinned
 /// tpcdsgen emits in ascending order: surrogate keys of dimension tables and ticket/order
-/// numbers of fact tables. Sold dates are not ordered.
+/// numbers of fact tables. Sold dates are not ordered. Each fact table is partitioned by its date
+/// key.
 fn table_columns(table: &str) -> TableColumns {
     let sort_keys: &'static [&'static str] = match table {
         "call_center" => &["cc_call_center_sk"],
@@ -74,9 +75,20 @@ fn table_columns(table: &str) -> TableColumns {
         "store" => &["s_state", "s_country"],
         _ => &[],
     };
+    let partition_columns: &'static [&'static str] = match table {
+        "store_sales" => &["ss_sold_date_sk"],
+        "store_returns" => &["sr_returned_date_sk"],
+        "catalog_sales" => &["cs_sold_date_sk"],
+        "catalog_returns" => &["cr_returned_date_sk"],
+        "web_sales" => &["ws_sold_date_sk"],
+        "web_returns" => &["wr_returned_date_sk"],
+        "inventory" => &["inv_date_sk"],
+        _ => &[],
+    };
     TableColumns {
         sort_keys,
         dictionary,
+        partition_columns,
     }
 }
 
@@ -90,21 +102,29 @@ pub fn get_query(id: &str) -> Result<String, DataFusionError> {
 
 async fn generate_table<A>(
     data_source: A,
-    table_name: &str,
+    table_name: &'static str,
     output: &DatasetOutput,
     spec: &TpcdsSpec,
     progress: &ProgressBar,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
-    A: Iterator<Item = Result<RecordBatch, ArrowError>>,
+    A: Iterator<Item = Result<RecordBatch, ArrowError>> + Send + 'static,
 {
     let mut writer = TableWriter::new(output, &spec.layout, table_name, table_columns(table_name));
     let mut rows = 0;
-    for batch in data_source {
-        let batch = batch?;
+    let generated = progress.clone();
+    let batches = data_source.map(move |batch| {
+        let batch = canonical_names(batch?, table_name)?;
         rows += batch.num_rows() as u64;
-        progress.set_message(format!("{table_name}: {} rows", HumanCount(rows)));
-        writer.write(canonical_names(batch, table_name)?).await?;
+        generated.set_message(format!("{table_name}: {} rows", HumanCount(rows)));
+        Ok(batch)
+    });
+    if writer.is_partitioned() {
+        writer.write_partitioned(batches).await?;
+    } else {
+        for batch in batches {
+            writer.write(batch?).await?;
+        }
     }
     writer.close().await?;
     progress.inc(1);

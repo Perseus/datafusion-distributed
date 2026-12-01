@@ -8,7 +8,7 @@ the repository's
 generated with, in a fixed order:
 
 ```
-testdata/tpch_parquet/scale_factor=1/max_file_size=134217728/dictionary=pages/sorted=false/
+testdata/tpch_parquet/scale_factor=1/max_file_size=134217728/dictionary=pages/sorted=false/partitioned=false/
 ```
 
 `run --dataset` and `compare` take the dataset's directory, absolute or relative
@@ -39,10 +39,19 @@ options:
 | `--max-file-size` | `max_file_size` | `134217728` (128 MiB) | Approximate maximum bytes per file; a file can exceed it by up to one batch                                                                  |
 | `--dictionary`    | `dictionary`    | `pages`               | `none` disables Parquet dictionary pages, `pages` keeps them, `arrow` also stores low-cardinality string columns as Arrow `Dictionary` types |
 | `--sorted`        | `sorted`        | `false`               | Write Parquet `sorting_columns` metadata for the columns the generator already emits in order                                                |
+| `--partitioned`   | `partitioned`   | `false`               | Write each table that has partition columns as one folder per partition, `<table>/<column>=<value>/`                                         |
 
 With `--sorted`, the sort keys declared for each table are listed in
 `table_columns` in
 `../datasets/src/tpch.rs` and `tpcds.rs`.
+
+With `--partitioned`, the partition columns are listed there too. Only TPC-DS
+has them: each fact table is split by its date key, which stays in the files.
+The generator spreads the rows of one date across the whole table. A writer
+that takes them in that order has to keep every date's file open until the last
+row, so the rows are sorted by date first. The sort holds up to 4 GiB in memory
+and writes the rest to temporary files in `TMPDIR`. TPC-H has no partition
+columns and rejects the flag.
 
 `_SUCCESS` is written once every table is complete, and rerunning a `prepare-*`
 command for a complete dataset does nothing. Any other non-empty destination,
@@ -163,7 +172,7 @@ with the source's parameters followed by `target_file_size`, and leaves the
 source unchanged:
 
 ```
-testdata/tpch_iceberg/scale_factor=1/.../sorted=false/target_file_size=1099511627776/
+testdata/tpch_iceberg/scale_factor=1/.../partitioned=false/target_file_size=1099511627776/
 ```
 
 It streams one source file at a time into unpartitioned, append-only Iceberg

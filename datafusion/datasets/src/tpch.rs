@@ -60,6 +60,7 @@ fn table_columns(table: &str) -> TableColumns {
     TableColumns {
         sort_keys,
         dictionary,
+        partition_columns: &[],
     }
 }
 
@@ -77,6 +78,10 @@ pub async fn generate_data(spec: &TpchSpec) -> Result<(), Box<dyn std::error::Er
     let sf = spec.scale_factor;
     if !sf.is_finite() || sf <= 0.0 {
         return Err(exec_datafusion_err!("scale factor must be positive").into());
+    }
+    // None of the TPC-H tables has partition columns, so there is nothing to partition.
+    if spec.layout.partitioned {
+        return Err(exec_datafusion_err!("TPC-H has no partitioned layout").into());
     }
     let output = &DatasetOutput::new(&spec.dataset()).await?;
     eprintln!("Generating {}", output.location());
