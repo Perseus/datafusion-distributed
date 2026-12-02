@@ -40,6 +40,14 @@ pub fn iceberg_desired_task_count(
         )
         .map(|count| {
             let count = file_limit.map_or(count, |files| count.min(files as f64));
+            datafusion_distributed::timing(
+                "ice_desired_task_count",
+                format_args!(
+                    "scan={} files={} bytes={total_bytes} task_count={count:.3}",
+                    if file_limit.is_some() { "eager" } else { "lazy" },
+                    file_limit.map_or("-".to_string(), |files| files.to_string()),
+                ),
+            );
             DesiredTaskCountEventResponse::soft(count)
         }),
     )

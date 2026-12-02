@@ -194,6 +194,10 @@ pub(crate) async fn plan_scan(
         if let Some(column_stats) = column_stats {
             apply_column_statistics(&mut statistics, column_stats);
         }
+        datafusion_distributed::timing(
+            "ice_statistics_done",
+            format_args!("table={timing_table} ms={:.3}", timing_ms()),
+        );
         let partitions = assign_files(planned.tasks().iter(), 1, partitioning.partition_count())?
             .pop()
             .expect("one task was assigned");

@@ -165,8 +165,15 @@ impl DataSource for EagerIcebergDataSource {
     fn open(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let task = datafusion_distributed::DistributedTaskContext::from_ctx(&context);
+        let timing_label = format!(
+            "scan=eager task={}/{} assigned={}",
+            task.task_index,
+            task.task_count,
+            self.planned_partition_tasks(partition)?.len()
+        );
         let count = self.planned_partition_tasks(partition)?.len();
         let source = self.clone();
         let tasks = futures::stream::iter(0..count)
@@ -174,7 +181,7 @@ impl DataSource for EagerIcebergDataSource {
                 Ok(source.files.tasks()[source.partitions[partition][offset]].clone())
             })
             .boxed();
-        self.scan.open(tasks, partition)
+        self.scan.open(tasks, partition, timing_label)
     }
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(

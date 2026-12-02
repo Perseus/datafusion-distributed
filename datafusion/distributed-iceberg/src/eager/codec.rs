@@ -75,7 +75,9 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
         let source = pb::AssignedScan::decode(buf).map_err(|error| {
             proto_error(format!("failed to decode EagerIcebergDataSource: {error}"))
         })?;
+        let proto_ms = timing_start.elapsed().as_secs_f64() * 1000.0;
         let scan = self.decode_config(source.config, ctx, proto_converter)?;
+        let config_ms = timing_start.elapsed().as_secs_f64() * 1000.0 - proto_ms;
         if source.partitions.is_empty()
             || source.partitions.len() != scan.partitioning.partition_count()
         {
@@ -96,6 +98,7 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let files_ms = timing_start.elapsed().as_secs_f64() * 1000.0 - proto_ms - config_ms;
         let mut source = EagerIcebergDataSource::from_file_groups(
             scan.schema,
             groups,
@@ -106,14 +109,16 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
         )?;
         source.scan.filters = scan.filters;
         source.scan.dynamic_filtering_enabled = scan.dynamic_filtering_enabled;
+        let ms = timing_start.elapsed().as_secs_f64() * 1000.0;
         datafusion_distributed::timing(
             "ice_decode",
             format_args!(
-                "table={} files={} bytes={} ms={:.3}",
+                "table={} files={} bytes={} proto_ms={proto_ms:.3} config_ms={config_ms:.3} \
+                 files_ms={files_ms:.3} build_ms={:.3} ms={ms:.3}",
                 crate::timing_table(source.files.tasks()),
                 source.files.tasks().len(),
                 buf.len(),
-                timing_start.elapsed().as_secs_f64() * 1000.0
+                ms - proto_ms - config_ms - files_ms,
             ),
         );
         Ok(DataSourceExec::from_data_source(source))
@@ -149,21 +154,32 @@ impl PhysicalExtensionCodec for EagerIcebergCodec {
                 Ok(pb::FileGroup { tasks })
             })
             .collect::<Result<Vec<_>>>()?;
+        let files_ms = timing_start.elapsed().as_secs_f64() * 1000.0;
+        let config = self.encode_config(source, proto_converter)?;
+        let config_ms = timing_start.elapsed().as_secs_f64() * 1000.0 - files_ms;
         let proto = pb::AssignedScan {
-            config: Some(self.encode_config(source, proto_converter)?),
+            config: Some(config),
             partitions,
         };
         let assigned_files: usize = proto.partitions.iter().map(|group| group.tasks.len()).sum();
+        let file_bytes: usize = proto
+            .partitions
+            .iter()
+            .flat_map(|group| &group.tasks)
+            .map(Vec::len)
+            .sum();
         let result = proto.encode(buf).map_err(|error| {
             proto_error(format!("failed to encode EagerIcebergDataSource: {error}"))
         });
+        let ms = timing_start.elapsed().as_secs_f64() * 1000.0;
         datafusion_distributed::timing(
             "ice_encode",
             format_args!(
-                "table={} files={assigned_files} bytes={} ms={:.3}",
+                "table={} files={assigned_files} bytes={} file_bytes={file_bytes} \
+                 files_ms={files_ms:.3} config_ms={config_ms:.3} proto_ms={:.3} ms={ms:.3}",
                 crate::timing_table(source.files.tasks()),
                 buf.len() - bytes_before,
-                timing_start.elapsed().as_secs_f64() * 1000.0
+                ms - files_ms - config_ms,
             ),
         );
         result

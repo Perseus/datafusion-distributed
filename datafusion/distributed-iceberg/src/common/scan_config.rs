@@ -136,7 +136,11 @@ impl ScanConfig {
         &self,
         tasks: FileScanTaskStream,
         partition: usize,
+        timing_label: String,
     ) -> Result<SendableRecordBatchStream> {
+        let timing = crate::ScanPartitionTiming::new(format!("{timing_label} partition={partition}"));
+        let pull_timing = Arc::clone(&timing);
+        let poll_timing = Arc::clone(&timing);
         let files_opened = MetricBuilder::new(&self.metrics)
             .with_category(MetricCategory::Rows)
             .counter("files_opened", partition);
@@ -151,12 +155,15 @@ impl ScanConfig {
         // are dropped before this, and the pruner counts them.
         let tasks = tasks
             .try_filter_map(move |mut task| {
+                let prune_start = std::time::Instant::now();
                 if let Some(pruner) = pruner.as_mut() {
                     if pruner.should_prune(&task) {
+                        pull_timing.file_pulled(&task, true, prune_start.elapsed());
                         return ready(Ok(None));
                     }
                     task = pruner.with_reader_filter(task);
                 }
+                pull_timing.file_pulled(&task, false, prune_start.elapsed());
                 ready(Ok(Some(task)))
             })
             .inspect_ok(move |_| files_opened.add(1))
@@ -166,9 +173,18 @@ impl ScanConfig {
         let reader_metrics = result.metrics().clone();
         let mut batches = result.stream().map_err(df_err);
         let stream = poll_fn(move |cx| {
+            let poll_start = std::time::Instant::now();
             let poll = batches.poll_next_unpin(cx);
+            let rows = match &poll {
+                std::task::Poll::Ready(Some(Ok(batch))) => Some(batch.num_rows()),
+                _ => None,
+            };
+            poll_timing.polled(poll_start.elapsed(), rows);
             if poll.is_ready() {
                 bytes_scanned.set(reader_metrics.bytes_read() as usize);
+            }
+            if let std::task::Poll::Ready(None) = &poll {
+                poll_timing.finish(true);
             }
             poll
         });

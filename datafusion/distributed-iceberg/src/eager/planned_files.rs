@@ -72,11 +72,31 @@ impl PlannedFiles {
     }
 
     pub(crate) async fn collect(scan: TableScan, context: &TaskContext) -> Result<Self> {
+        let start = std::time::Instant::now();
         let mut planned = Self::new(context);
         let mut stream = scan.plan_files().await.map_err(df_err)?;
+        // plan_files returns once the stream is set up. The manifest reads and the file
+        // filtering happen while we pull from the stream.
+        let setup_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut first_task_ms = None;
+        let mut push_time = std::time::Duration::ZERO;
         while let Some(task) = stream.try_next().await.map_err(df_err)? {
+            first_task_ms.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
+            let push_start = std::time::Instant::now();
             planned.push(task)?;
+            push_time += push_start.elapsed();
         }
+        datafusion_distributed::timing(
+            "ice_collect_steps",
+            format_args!(
+                "table={} files={} setup_ms={setup_ms:.3} first_file_ms={} push_ms={:.3} ms={:.3}",
+                crate::timing_table(planned.tasks()),
+                planned.tasks.len(),
+                first_task_ms.map_or("-".to_string(), |ms| format!("{ms:.3}")),
+                push_time.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         Ok(planned)
     }
 }
