@@ -34,6 +34,16 @@ pub(super) async fn prepare_static_plan(
         let Stage::Local(stage) = plan.input_stage() else {
             return exec_err!("Input stage from network boundary was not in Local state");
         };
+        crate::timing(
+            "stage_visit",
+            format_args!(
+                "q={} stage={} tasks={} boundary={}",
+                stage.query_id,
+                stage.num,
+                stage.tasks,
+                plan.name()
+            ),
+        );
         let dynamic_filter_anchors =
             if is_remote_dynamic_filtering_enabled(query_coordinator.session_config())? {
                 orphan_dynamic_filter_consumers(&stage.plan)?

@@ -322,6 +322,20 @@ impl<'a> StageCoordinator<'a> {
         // Read from the worker -> coordinator stream and fail the query on error.
         self.spawner.spawn_unbounded(async move {
             while let Some(msg) = worker_to_coordinator_stream.try_next().await? {
+                let timing_kind = match &msg {
+                    WorkerToCoordinatorMsg::TaskMetrics(_) => "task_metrics",
+                    WorkerToCoordinatorMsg::TaskCompletedDynamicFilters(_) => "completed_filters",
+                    WorkerToCoordinatorMsg::ProducedDynamicFilter(_) => "produced_filter",
+                    WorkerToCoordinatorMsg::LoadInfo(_) => "load_info",
+                    WorkerToCoordinatorMsg::LoadInfoEos => "load_info_eos",
+                };
+                crate::timing(
+                    "coord_worker_msg",
+                    format_args!(
+                        "q={} stage={} task={} kind={timing_kind}",
+                        task_key.query_id, task_key.stage_id, task_key.task_number
+                    ),
+                );
                 match msg {
                     WorkerToCoordinatorMsg::TaskMetrics(metrics) => {
                         if let Some(task_metrics) = task_metrics.take() {

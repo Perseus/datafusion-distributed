@@ -55,6 +55,17 @@ impl Worker {
         // can be merged into a single one at the end of this function.
         let n_streams = request.target_partition_end - request.target_partition_start;
         let mut streams = Vec::with_capacity(n_streams);
+        let task_timing = crate::TaskStreamTiming::new(
+            format!(
+                "q={} stage={} task={} partitions={}..{} head={plan_name}",
+                request.task_key.query_id,
+                request.task_key.stage_id,
+                request.task_key.task_number,
+                request.target_partition_start,
+                request.target_partition_end
+            ),
+            n_streams,
+        );
         for partition in request.target_partition_start..request.target_partition_end {
             if partition >= partition_count {
                 return exec_err!(
@@ -63,6 +74,20 @@ impl Worker {
             }
 
             let stream = outcome_tracker.track(plan.execute(partition, Arc::clone(&task_ctx))?);
+            let batch_timing = Arc::clone(&task_timing);
+            let end_timing = Arc::clone(&task_timing);
+            let stream = futures::StreamExt::chain(
+                futures::StreamExt::map(stream, move |item| {
+                    if let Ok(batch) = &item {
+                        batch_timing.batch(batch.num_rows());
+                    }
+                    item
+                }),
+                futures::stream::poll_fn(move |_| {
+                    end_timing.partition_done();
+                    std::task::Poll::Ready(None)
+                }),
+            );
             let stream_schema = plan.schema();
 
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);

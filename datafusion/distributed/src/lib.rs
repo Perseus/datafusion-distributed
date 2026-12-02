@@ -106,3 +106,57 @@ pub fn timing_lap(pass: &str, start: &mut std::time::Instant) {
     );
     *start = std::time::Instant::now();
 }
+
+/// Temporary: counts what one `execute_task` request's partition streams produce, and prints
+/// one line when the first batch comes out and one when the last stream ends.
+#[doc(hidden)]
+pub struct TaskStreamTiming {
+    label: String,
+    start: std::time::Instant,
+    remaining: std::sync::atomic::AtomicUsize,
+    rows: std::sync::atomic::AtomicUsize,
+    batches: std::sync::atomic::AtomicUsize,
+}
+
+impl TaskStreamTiming {
+    pub fn new(label: String, partitions: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            label,
+            start: std::time::Instant::now(),
+            remaining: std::sync::atomic::AtomicUsize::new(partitions),
+            rows: std::sync::atomic::AtomicUsize::new(0),
+            batches: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub fn batch(&self, rows: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.rows.fetch_add(rows, Relaxed);
+        if self.batches.fetch_add(1, Relaxed) == 0 {
+            timing(
+                "w_task_first_batch",
+                format_args!("{} ms={:.3}", self.label, self.ms()),
+            );
+        }
+    }
+
+    pub fn partition_done(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.remaining.fetch_sub(1, Relaxed) == 1 {
+            timing(
+                "w_task_streams_end",
+                format_args!(
+                    "{} rows={} batches={} ms={:.3}",
+                    self.label,
+                    self.rows.load(Relaxed),
+                    self.batches.load(Relaxed),
+                    self.ms()
+                ),
+            );
+        }
+    }
+}
